@@ -1,0 +1,13 @@
+{
+  "name": "nivas-os",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "NivasOS — Multi-Tenant Residential Rental & Property Management OS (Separate-DB Architecture)",
+  "scripts": {
+    "start": "node server/index.mjs",
+    "dev": "node --watch server/index.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "pg:check": "node server/pg-migrate.mjs"
+  }
+}
