@@ -1,0 +1,9 @@
+{
+  "name": "NivasOS — Residential Property & Rental OS",
+  "short_name": "NivasOS",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b0f17",
+  "theme_color": "#6366f1",
+  "description": "Multi-tenant residential rental, metered billing, watchman reporting, and KYC vault."
+}
