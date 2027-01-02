@@ -1,3 +1,14 @@
+/**
+ * NivasOS Multi-Tenant SQLite Router
+ * ---------------------------------------------------------------------------
+ * Manages separate SQLite (`.db`) files:
+ *   - `data/central_control_plane.db`: central user routing, devices, inquiries, owner registry
+ *   - `data/owners/nivas_<owner>.db`: isolated per-owner database (buildings, flats, bills, KYC)
+ *
+ * Because each Property Owner gets an isolated `.db` file, data belonging to
+ * Owner A can never mix with Owner B, and the Operator role can manage public
+ * property setup without accessing private financial/KYC tables.
+ */
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -10,10 +21,24 @@ import {
   maskPhone,
   sha256Hex
 } from './crypto.mjs';
+import {
+  readCentralSqlite,
+  readOwnerSqlite,
+  saveCentralSqlite,
+  saveOwnerSqlite
+} from './sqlite-store.mjs';
+import { makeDemoPhotoSvgDataUri } from './media.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_DATA_DIR = path.resolve(__dirname, '..', 'data');
 
+export const OPERATOR_PUBLIC_CONTACT = {
+  name: 'Ananya Rao (Property Operator)',
+  phone: '9000011000',
+  label: 'NivasOS Helpdesk • No Direct Owner Number Shared'
+};
+
+/** Resolves where SQLite `.db` files live (respects `NIVAS_DATA_DIR` for tests). */
 function getStoragePaths() {
   const dataDir = process.env.NIVAS_DATA_DIR
     ? path.resolve(process.env.NIVAS_DATA_DIR)
@@ -21,7 +46,7 @@ function getStoragePaths() {
   return {
     dataDir,
     ownersDir: path.join(dataDir, 'owners'),
-    centralPath: path.join(dataDir, 'central_control_plane.json')
+    centralPath: path.join(dataDir, 'central_control_plane.db')
   };
 }
 
@@ -31,19 +56,22 @@ function ensureDirs() {
   fs.mkdirSync(ownersDir, { recursive: true });
 }
 
-function writeJsonAtomic(filePath, data) {
-  const tmpPath = `${filePath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tmpPath, filePath);
-}
-
-function readJson(filePath) {
-  return JSON.parse(fs.readFileSync(filePath, 'utf8'));
-}
-
+/** Creates initial demo SQLite databases on first startup. */
 function createInitialSeed() {
   const ownerAId = 'owner_skyline';
   const ownerBId = 'owner_palmgrove';
+
+  const userOperator = {
+    id: 'usr_operator_ananya',
+    phone_hmac: hmacBlindIndex('9000011000'),
+    phone_encrypted: encryptField('9000011000'),
+    phone_masked: maskPhone('9000011000'),
+    display_name: 'Ananya Rao',
+    email_masked: 'op***@nivasos.in',
+    password_hash: hashSecret('123456'),
+    mpin_hash: null,
+    status: 'active'
+  };
 
   const userOwnerA = {
     id: 'usr_owner_meera',
@@ -52,6 +80,7 @@ function createInitialSeed() {
     phone_masked: maskPhone('9820011001'),
     display_name: 'Meera Sharma',
     email_masked: 'me***@skylineresidency.in',
+    password_hash: hashSecret('246810'),
     mpin_hash: hashSecret('246810'),
     status: 'active'
   };
@@ -63,6 +92,7 @@ function createInitialSeed() {
     phone_masked: maskPhone('9845022002'),
     display_name: 'Vikram Nair',
     email_masked: 'vi***@palmgrove.in',
+    password_hash: hashSecret('135790'),
     mpin_hash: hashSecret('135790'),
     status: 'active'
   };
@@ -103,13 +133,22 @@ function createInitialSeed() {
     phone_encrypted: encryptField('9123456789'),
     phone_masked: maskPhone('9123456789'),
     display_name: 'Ramesh Kumar',
+    password_hash: hashSecret('1122'),
     mpin_hash: hashSecret('1122'),
     status: 'active'
   };
 
   const centralControlPlane = {
     schema: '01_central_control_plane',
-    users: [userOwnerA, userOwnerB, userResidentRiya, userResidentArjun, userResidentKabir, userWatchmanRamesh],
+    users: [
+      userOperator,
+      userOwnerA,
+      userOwnerB,
+      userResidentRiya,
+      userResidentArjun,
+      userResidentKabir,
+      userWatchmanRamesh
+    ],
     otp_challenges: [],
     trusted_devices: [
       {
@@ -134,26 +173,37 @@ function createInitialSeed() {
         owner_id: ownerAId,
         primary_user_id: userOwnerA.id,
         business_name: 'Skyline Residency & Annex',
-        db_name: 'nivas_owner_skyline.json',
-        db_host: 'ap-south-1-rds-priv-01.internal',
+        db_name: 'nivas_owner_skyline.db',
+        db_host: 'sqlite-isolated-01.local',
         storage_prefix: 'vault/owner_skyline/',
         provisioning_status: 'ready',
-        schema_version: 1,
+        schema_version: 2,
         created_at: '2026-01-10T09:00:00.000Z'
       },
       {
         owner_id: ownerBId,
         primary_user_id: userOwnerB.id,
         business_name: 'Palm Grove Suites',
-        db_name: 'nivas_owner_palmgrove.json',
-        db_host: 'ap-south-1-rds-priv-02.internal',
+        db_name: 'nivas_owner_palmgrove.db',
+        db_host: 'sqlite-isolated-02.local',
         storage_prefix: 'vault/owner_palmgrove/',
         provisioning_status: 'ready',
-        schema_version: 1,
+        schema_version: 2,
         created_at: '2026-03-04T09:00:00.000Z'
       }
     ],
     user_assignments: [
+      {
+        id: 'asg_op_1',
+        user_id: userOperator.id,
+        owner_id: 'platform_operator',
+        building_id: null,
+        room_id: null,
+        role: 'operator',
+        is_head_of_family: false,
+        invite_code_hash: null,
+        status: 'active'
+      },
       {
         id: 'asg_1',
         user_id: userOwnerA.id,
@@ -185,6 +235,7 @@ function createInitialSeed() {
         role: 'resident',
         is_head_of_family: true,
         invite_code_hash: hashSecret('1020'),
+        invite_code_plain_hint: '1020',
         status: 'active'
       },
       {
@@ -196,6 +247,7 @@ function createInitialSeed() {
         role: 'resident',
         is_head_of_family: true,
         invite_code_hash: hashSecret('4829'),
+        invite_code_plain_hint: '4829',
         status: 'pending_kyc'
       },
       {
@@ -207,6 +259,7 @@ function createInitialSeed() {
         role: 'resident',
         is_head_of_family: true,
         invite_code_hash: hashSecret('2010'),
+        invite_code_plain_hint: '2010',
         status: 'active'
       },
       {
@@ -217,7 +270,8 @@ function createInitialSeed() {
         room_id: null,
         role: 'watchman',
         is_head_of_family: false,
-        invite_code_hash: null,
+        invite_code_hash: hashSecret('1122'),
+        invite_code_plain_hint: '1122',
         status: 'active'
       },
       {
@@ -229,12 +283,32 @@ function createInitialSeed() {
         role: 'resident',
         is_head_of_family: true,
         invite_code_hash: hashSecret('9911'),
+        invite_code_plain_hint: '9911',
         status: 'active'
+      }
+    ],
+    property_inquiries: [
+      {
+        id: 'inq_seed_1',
+        owner_id: ownerAId,
+        building_id: 'bld_skyline_1',
+        room_id: 'rm_302',
+        room_number: '302',
+        customer_name: 'Neha Sharma',
+        customer_phone_encrypted: encryptField('9811100222'),
+        customer_phone_masked: maskPhone('9811100222'),
+        message: 'Looking to shift next month with family. Want to schedule a visit.',
+        preferred_move_in: '2027-01-05',
+        status: 'new',
+        operator_notes: 'Awaiting Operator callback before coordinating visit with Owner.',
+        linked_tenancy_id: null,
+        created_at: '2026-12-30T10:15:00.000Z',
+        updated_at: '2026-12-30T10:15:00.000Z'
       }
     ]
   };
 
-  // Dedicated Tenant Database for Owner A (Skyline Residency)
+  // Sample receipt proof for Owner A
   const receipt1Payload = {
     receipt_number: 'NV-202611-102-101',
     tenancy_id: 'ten_102',
@@ -248,17 +322,36 @@ function createInitialSeed() {
     issued_at: '2026-11-05T10:22:00.000Z'
   };
 
+  // Isolated Owner A Database (Skyline Residency & Emerald Annex)
   const ownerADb = {
     schema: '02_owner_tenant_schema',
     owner_id: ownerAId,
-    db_name: 'nivas_owner_skyline.json',
+    db_name: 'nivas_owner_skyline.db',
     buildings: [
       {
         id: 'bld_skyline_1',
         name: 'Skyline Residency',
         address: '14th Cross, Indiranagar, Bengaluru 560038',
         total_floors: 3,
+        flats_per_floor: 2,
+        selected_unit_types: ['1BHK', '2BHK'],
         water_split_rule: 'equal_occupied',
+        latitude: 12.9784,
+        longitude: 77.6408,
+        amenities: ['RO Filter', 'Geyser', 'Watchman Security', 'Power Backup', '2-Wheeler Parking'],
+        photos: [
+          makeDemoPhotoSvgDataUri('Skyline Residency', 'Indiranagar • Main Building View', '#4f46e5', '#0284c7')
+        ],
+        nearby: {
+          main_road: { name: '100 Feet Road', distance_km: 0.2 },
+          hospital: { name: 'Manipal Hospital HAL', distance_km: 1.5 },
+          school: { name: 'National Public School', distance_km: 0.8 },
+          mall: { name: 'Garuda / Phoenix Mall', distance_km: 2.3 },
+          garden: { name: 'Indiranagar Park', distance_km: 0.4 },
+          function_hall: { name: 'Sri Sai Convention Hall', distance_km: 1.1 },
+          railway: { name: 'Baiyappanahalli Metro & Rail', distance_km: 3.2 },
+          airport: { name: 'Kempegowda International Airport', distance_km: 36.5 }
+        },
         tank_clean_interval_days: 90,
         last_tank_clean_date: '2026-10-18',
         last_filter_service_date: '2026-11-22'
@@ -268,21 +361,39 @@ function createInitialSeed() {
         name: 'Emerald Annex',
         address: 'HSR Layout Sector 2, Bengaluru 560102',
         total_floors: 2,
+        flats_per_floor: 2,
+        selected_unit_types: ['1BHK'],
         water_split_rule: 'equal_occupied',
+        latitude: 12.9121,
+        longitude: 77.6446,
+        amenities: ['RO Filter', 'Geyser', 'Watchman Security', 'Lift'],
+        photos: [
+          makeDemoPhotoSvgDataUri('Emerald Annex', 'HSR Sector 2 • Peaceful Block', '#059669', '#0d9488')
+        ],
+        nearby: {
+          main_road: { name: '27th Main Road HSR', distance_km: 0.15 },
+          hospital: { name: 'Narayana Multispeciality', distance_km: 1.9 },
+          school: { name: 'Freedom International School', distance_km: 0.7 },
+          mall: { name: 'Market Square Mall', distance_km: 2.6 },
+          garden: { name: 'Agara Lake Park', distance_km: 0.9 },
+          function_hall: { name: 'Green Lawn Mandapam', distance_km: 1.4 },
+          railway: { name: 'Carmelaram Railway Station', distance_km: 6.4 },
+          airport: { name: 'Kempegowda International Airport', distance_km: 43.0 }
+        },
         tank_clean_interval_days: 90,
         last_tank_clean_date: '2026-11-02',
         last_filter_service_date: '2026-12-01'
       }
     ],
     rooms: [
-      { id: 'rm_101', building_id: 'bld_skyline_1', room_number: '101', floor_number: 1, unit_type: '2BHK', status: 'occupied' },
-      { id: 'rm_102', building_id: 'bld_skyline_1', room_number: '102', floor_number: 1, unit_type: '2BHK', status: 'occupied' },
-      { id: 'rm_201', building_id: 'bld_skyline_1', room_number: '201', floor_number: 2, unit_type: '1BHK', status: 'occupied' },
-      { id: 'rm_202', building_id: 'bld_skyline_1', room_number: '202', floor_number: 2, unit_type: '1BHK', status: 'occupied' },
-      { id: 'rm_301', building_id: 'bld_skyline_1', room_number: '301', floor_number: 3, unit_type: '2BHK', status: 'notice_period' },
-      { id: 'rm_302', building_id: 'bld_skyline_1', room_number: '302', floor_number: 3, unit_type: '1BHK', status: 'vacant' },
-      { id: 'rm_a101', building_id: 'bld_skyline_2', room_number: 'A-101', floor_number: 1, unit_type: '1BHK', status: 'occupied' },
-      { id: 'rm_a102', building_id: 'bld_skyline_2', room_number: 'A-102', floor_number: 1, unit_type: '1BHK', status: 'vacant' }
+      { id: 'rm_101', building_id: 'bld_skyline_1', room_number: '101', floor_number: 1, unit_type: '2BHK', status: 'occupied', is_listed: false, amenities: ['RO Filter', 'Geyser', 'Balcony'], photos: [] },
+      { id: 'rm_102', building_id: 'bld_skyline_1', room_number: '102', floor_number: 1, unit_type: '2BHK', status: 'occupied', is_listed: false, amenities: ['RO Filter', 'Geyser', 'Watchman Security'], photos: [makeDemoPhotoSvgDataUri('Flat 102 • Living & Kitchen', '2BHK • Skyline Residency', '#4338ca', '#6366f1')] },
+      { id: 'rm_201', building_id: 'bld_skyline_1', room_number: '201', floor_number: 2, unit_type: '1BHK', status: 'occupied', is_listed: false, amenities: ['Watchman Security'], photos: [] },
+      { id: 'rm_202', building_id: 'bld_skyline_1', room_number: '202', floor_number: 2, unit_type: '1BHK', status: 'occupied', is_listed: false, amenities: ['Geyser', 'Watchman Security'], photos: [] },
+      { id: 'rm_301', building_id: 'bld_skyline_1', room_number: '301', floor_number: 3, unit_type: '2BHK', status: 'notice_period', is_listed: true, amenities: ['RO Filter', 'Geyser', 'Watchman Security', 'Power Backup'], photos: [makeDemoPhotoSvgDataUri('Flat 301 • Bright 2BHK', 'Top Floor • Available Soon', '#d97706', '#4f46e5')] },
+      { id: 'rm_302', building_id: 'bld_skyline_1', room_number: '302', floor_number: 3, unit_type: '1BHK', status: 'vacant', is_listed: true, amenities: ['RO Filter', 'Geyser', 'Watchman Security', '2-Wheeler Parking'], photos: [makeDemoPhotoSvgDataUri('Flat 302 • Freshly Painted 1BHK', 'Ready to Move • Indiranagar', '#059669', '#4f46e5')] },
+      { id: 'rm_a101', building_id: 'bld_skyline_2', room_number: 'A-101', floor_number: 1, unit_type: '1BHK', status: 'occupied', is_listed: false, amenities: ['RO Filter', 'Geyser'], photos: [] },
+      { id: 'rm_a102', building_id: 'bld_skyline_2', room_number: 'A-102', floor_number: 1, unit_type: '1BHK', status: 'vacant', is_listed: true, amenities: ['Geyser', 'Watchman Security', 'Lift'], photos: [makeDemoPhotoSvgDataUri('Flat A-102 • Cozy 1BHK', 'Emerald Annex • HSR Layout', '#0284c7', '#059669')] }
     ],
     tenancies: [
       {
@@ -590,6 +701,7 @@ function createInitialSeed() {
           { item: 'Ceiling Fans (Atomberg BLDC)', count: 3, condition: 'Working' },
           { item: 'Geyser (15L Racold)', count: 1, condition: 'Working' }
         ],
+        photos: [],
         resident_signature_present: true,
         owner_signature_present: true,
         signed_at: '2026-05-10T12:15:00.000Z'
@@ -606,6 +718,7 @@ function createInitialSeed() {
           { item: 'LED Bulbs', count: 5, condition: 'Working' },
           { item: 'Ceiling Fans', count: 3, condition: 'Working' }
         ],
+        photos: [],
         resident_signature_present: true,
         owner_signature_present: true,
         signed_at: '2026-08-01T11:00:00.000Z'
@@ -828,7 +941,7 @@ function createInitialSeed() {
         channel: 'whatsapp',
         recipient_masked: '+91 ••••••6655',
         template: 'TENANT_ONBOARD_INVITE',
-        message: 'Welcome Arjun! Meera Sharma invited you to Skyline Residency Room 202. Download NivasOS & login with your phone + Room Code 4829.',
+        message: 'Welcome Arjun! Meera Sharma invited you to Skyline Residency Room 202. Login with your phone + Room Code 4829.',
         sent_at: '2026-12-14T08:05:00.000Z'
       }
     ],
@@ -856,27 +969,45 @@ function createInitialSeed() {
     ]
   };
 
-  // Completely Separate Tenant Database for Owner B (Palm Grove Suites)
+  // Isolated Owner B Database (Palm Grove Suites)
   const ownerBDb = {
     schema: '02_owner_tenant_schema',
     owner_id: ownerBId,
-    db_name: 'nivas_owner_palmgrove.json',
+    db_name: 'nivas_owner_palmgrove.db',
     buildings: [
       {
         id: 'bld_palm_1',
         name: 'Palm Grove Suites',
         address: '80 Feet Road, Koramangala 4th Block, Bengaluru',
         total_floors: 2,
+        flats_per_floor: 2,
+        selected_unit_types: ['1BHK', 'Studio'],
         water_split_rule: 'equal_occupied',
+        latitude: 12.9352,
+        longitude: 77.6245,
+        amenities: ['RO Filter', 'Geyser', 'Watchman Security', '2-Wheeler Parking'],
+        photos: [
+          makeDemoPhotoSvgDataUri('Palm Grove Suites', 'Koramangala 4th Block • Boutique Flats', '#0284c7', '#4f46e5')
+        ],
+        nearby: {
+          main_road: { name: '80 Feet Road', distance_km: 0.1 },
+          hospital: { name: 'St. John Medical Hospital', distance_km: 1.3 },
+          school: { name: 'Bethany High School', distance_km: 0.6 },
+          mall: { name: 'Forum Koramangala Mall', distance_km: 1.7 },
+          garden: { name: 'Koramangala BDA Park', distance_km: 0.3 },
+          function_hall: { name: 'Koramangala Club Hall', distance_km: 0.9 },
+          railway: { name: 'Bengaluru City Junction', distance_km: 8.5 },
+          airport: { name: 'Kempegowda International Airport', distance_km: 39.2 }
+        },
         tank_clean_interval_days: 90,
         last_tank_clean_date: '2026-11-15',
         last_filter_service_date: '2026-12-03'
       }
     ],
     rooms: [
-      { id: 'rm_pg_101', building_id: 'bld_palm_1', room_number: 'P-101', floor_number: 1, unit_type: 'Studio', status: 'occupied' },
-      { id: 'rm_pg_102', building_id: 'bld_palm_1', room_number: 'P-102', floor_number: 1, unit_type: '1BHK', status: 'vacant' },
-      { id: 'rm_pg_201', building_id: 'bld_palm_1', room_number: 'P-201', floor_number: 2, unit_type: '1BHK', status: 'occupied' }
+      { id: 'rm_pg_101', building_id: 'bld_palm_1', room_number: 'P-101', floor_number: 1, unit_type: 'Studio', status: 'occupied', is_listed: false, amenities: ['RO Filter', 'Geyser'], photos: [] },
+      { id: 'rm_pg_102', building_id: 'bld_palm_1', room_number: 'P-102', floor_number: 1, unit_type: '1BHK', status: 'vacant', is_listed: true, amenities: ['RO Filter', 'Geyser', 'Watchman Security', '2-Wheeler Parking'], photos: [makeDemoPhotoSvgDataUri('Flat P-102 • Modern 1BHK', 'Koramangala • Walking Distance 80ft Rd', '#059669', '#0284c7')] },
+      { id: 'rm_pg_201', building_id: 'bld_palm_1', room_number: 'P-201', floor_number: 2, unit_type: '1BHK', status: 'occupied', is_listed: false, amenities: ['RO Filter', 'Watchman Security'], photos: [] }
     ],
     tenancies: [
       {
@@ -997,18 +1128,19 @@ function createInitialSeed() {
         action: 'DB_PROVISIONED',
         resource_type: 'owner_db',
         resource_id: ownerBId,
-        summary: 'Isolated database nivas_owner_palmgrove initialized',
+        summary: 'Isolated SQLite database nivas_owner_palmgrove.db initialized',
         created_at: '2026-03-04T09:00:00.000Z'
       }
     ]
   };
 
   const { ownersDir, centralPath } = getStoragePaths();
-  writeJsonAtomic(centralPath, centralControlPlane);
-  writeJsonAtomic(path.join(ownersDir, 'nivas_owner_skyline.json'), ownerADb);
-  writeJsonAtomic(path.join(ownersDir, 'nivas_owner_palmgrove.json'), ownerBDb);
+  saveCentralSqlite(centralPath, centralControlPlane);
+  saveOwnerSqlite(path.join(ownersDir, 'nivas_owner_skyline.db'), ownerADb);
+  saveOwnerSqlite(path.join(ownersDir, 'nivas_owner_palmgrove.db'), ownerBDb);
 }
 
+/** Ensures SQLite storage folders and initial `.db` seed files exist. */
 export function initStorage() {
   ensureDirs();
   const { centralPath } = getStoragePaths();
@@ -1019,11 +1151,12 @@ export function initStorage() {
 
 export function readCentralDb() {
   initStorage();
-  return readJson(getStoragePaths().centralPath);
+  return readCentralSqlite(getStoragePaths().centralPath);
 }
 
 export function saveCentralDb(db) {
-  writeJsonAtomic(getStoragePaths().centralPath, db);
+  initStorage();
+  saveCentralSqlite(getStoragePaths().centralPath, db);
 }
 
 export function resolveOwnerDbMeta(ownerId) {
@@ -1040,9 +1173,7 @@ export function readOwnerDb(ownerId) {
   if (!fs.existsSync(dbPath)) {
     throw new Error(`Isolated tenant DB file missing: ${meta.db_name}`);
   }
-  const db = readJson(dbPath);
-  if (!Array.isArray(db.extra_charges)) db.extra_charges = [];
-  return db;
+  return readOwnerSqlite(dbPath);
 }
 
 export function saveOwnerDb(ownerId, tenantDb) {
@@ -1051,24 +1182,25 @@ export function saveOwnerDb(ownerId, tenantDb) {
     throw new Error(`Owner database not found for ${ownerId}`);
   }
   const dbPath = path.join(getStoragePaths().ownersDir, meta.db_name);
-  writeJsonAtomic(dbPath, tenantDb);
+  saveOwnerSqlite(dbPath, tenantDb);
 }
 
+/** Provisions a brand-new isolated SQLite `.db` database for a newly onboarded Owner. */
 export function provisionNewOwnerDb({ userId, businessName }) {
   const central = readCentralDb();
   const shortId = crypto.randomBytes(4).toString('hex');
   const ownerId = `owner_${shortId}`;
-  const dbName = `nivas_${ownerId}.json`;
+  const dbName = `nivas_${ownerId}.db`;
 
   const registryEntry = {
     owner_id: ownerId,
     primary_user_id: userId,
     business_name: businessName,
     db_name: dbName,
-    db_host: 'ap-south-1-rds-priv-auto.internal',
+    db_host: 'sqlite-isolated.local',
     storage_prefix: `vault/${ownerId}/`,
     provisioning_status: 'ready',
-    schema_version: 1,
+    schema_version: 2,
     created_at: new Date().toISOString()
   };
 
@@ -1112,32 +1244,35 @@ export function provisionNewOwnerDb({ userId, businessName }) {
         action: 'OWNER_DB_PROVISIONED',
         resource_type: 'owner_db',
         resource_id: ownerId,
-        summary: `Provisioned isolated database ${dbName} for ${businessName}`,
+        summary: `Provisioned isolated SQLite database ${dbName} for ${businessName}`,
         created_at: new Date().toISOString()
       }
     ]
   };
 
-  writeJsonAtomic(path.join(getStoragePaths().ownersDir, dbName), blankOwnerDb);
+  saveOwnerSqlite(path.join(getStoragePaths().ownersDir, dbName), blankOwnerDb);
   saveCentralDb(central);
   return registryEntry;
 }
 
+/** Summarizes all isolated `.db` files for the Owner security/isolation panel. */
 export function getDbIsolationOverview(activeOwnerId) {
   const central = readCentralDb();
   const { ownersDir } = getStoragePaths();
-  const files = fs.readdirSync(ownersDir).map((f) => {
-    const stat = fs.statSync(path.join(ownersDir, f));
-    const reg = central.owners_registry.find((o) => o.db_name === f);
-    return {
-      db_name: f,
-      owner_id: reg?.owner_id || 'unknown',
-      business_name: reg?.business_name || 'Isolated Tenant',
-      db_host: reg?.db_host || 'private-vpc',
-      size_kb: Number((stat.size / 1024).toFixed(1)),
-      is_active_session: reg?.owner_id === activeOwnerId,
-      access_status: reg?.owner_id === activeOwnerId ? 'UNLOCKED_FOR_SESSION' : 'ISOLATED_NO_ACCESS'
-    };
-  });
+  const files = fs.readdirSync(ownersDir)
+    .filter((f) => f.endsWith('.db'))
+    .map((f) => {
+      const stat = fs.statSync(path.join(ownersDir, f));
+      const reg = central.owners_registry.find((o) => o.db_name === f);
+      return {
+        db_name: f,
+        owner_id: reg?.owner_id || 'unknown',
+        business_name: reg?.business_name || 'Isolated Tenant',
+        db_host: reg?.db_host || 'sqlite-isolated',
+        size_kb: Number((stat.size / 1024).toFixed(1)),
+        is_active_session: reg?.owner_id === activeOwnerId,
+        access_status: reg?.owner_id === activeOwnerId ? 'UNLOCKED_FOR_SESSION' : 'ISOLATED_NO_ACCESS'
+      };
+    });
   return files;
 }
